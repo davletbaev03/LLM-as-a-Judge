@@ -3,210 +3,197 @@ import re
 import streamlit as st
 from openai import OpenAI
 
-st.set_page_config(page_title="LLM-as-a-Judge", page_icon="⚖️", layout="wide")
-
-st.title("⚖️ Сравнение ответов LLM")
-st.caption("DeepSeek и GigaChat отвечают на один запрос. DeepSeek оценивает ответы по единой рубрике.")
-
-with st.sidebar:
-    st.header("Подключение API")
-    deepseek_key = st.text_input(
-        "DeepSeek API key",
-        value=st.secrets.get("DEEPSEEK_API_KEY", ""),
-        type="password",
-        help="Ключ DeepSeek. Можно задать в Streamlit Secrets.",
-    )
-    giga_key = st.text_input(
-        "GigaChat AI Studio API key",
-        value=st.secrets.get("GIGA_API_KEY", ""),
-        type="password",
-        help="Ключ именно GigaChat AI Studio, не классический OAuth-ключ GigaChat.",
-    )
-    st.divider()
-    deepseek_model = st.text_input("Модель DeepSeek", value="deepseek-chat")
-    giga_model_override = st.text_input(
-        "Модель GigaChat (необязательно)",
-        value="",
-        placeholder="Оставь пустым для автоматического выбора",
-    )
-    st.caption("Ключи не сохраняются в коде приложения.")
-
-prompt = st.text_area(
-    "Запрос для обеих моделей",
-    height=130,
-    placeholder="Например: Объясни разницу между TCP и UDP простыми словами и приведи пример...",
-)
+st.set_page_config(page_title="LLM-as-a-Judge Demo", page_icon="⚖️", layout="wide")
 
 WEIGHTS = {
-    "Точность": 0.40,
-    "Полнота": 0.25,
-    "Понятность": 0.20,
-    "Следование инструкции": 0.15,
+    "Точность": 40,
+    "Полнота": 25,
+    "Понятность": 20,
+    "Следование инструкции": 15,
 }
 
-def make_client(key, base_url):
-    return OpenAI(api_key=key, base_url=base_url, timeout=90.0, max_retries=1)
+st.title("⚖️ LLM-as-a-Judge")
+st.caption("Сравнение двух моделей и оценка ответов третьей моделью")
 
-def get_giga_model(client):
-    if giga_model_override.strip():
-        return giga_model_override.strip()
-    models = client.models.list()
-    ids = [m.id for m in models.data]
-    if not ids:
-        raise RuntimeError("GigaChat AI Studio не вернул список доступных моделей.")
-    # Не выбираем embedding-модели для генерации текста.
-    chat_ids = [model_id for model_id in ids if "embed" not in model_id.lower()]
-    return chat_ids[0] if chat_ids else ids[0]
+with st.sidebar:
+    st.header("Подключение моделей")
+    st.caption("Для каждого участника укажи API-ключ, Base URL и точный ID модели. Поддерживаются OpenAI-совместимые API.")
 
-def ask_model(client, model, prompt):
+    with st.expander("Модель A", expanded=True):
+        a_key = st.text_input("API-ключ A", type="password", key="a_key")
+        a_url = st.text_input("Base URL A", value="https://api.groq.com/openai/v1", key="a_url")
+        a_model = st.text_input("Модель A", value="llama-3.3-70b-versatile", key="a_model")
+
+    with st.expander("Модель B", expanded=True):
+        b_key = st.text_input("API-ключ B", type="password", key="b_key")
+        b_url = st.text_input("Base URL B", value="https://api.aistudio.giga.chat/v1", key="b_url")
+        b_model = st.text_input("Модель B", value="", placeholder="Точный ID модели из списка провайдера", key="b_model")
+
+    with st.expander("Модель-судья", expanded=True):
+        j_key = st.text_input("API-ключ судьи", type="password", key="j_key")
+        j_url = st.text_input("Base URL судьи", value="https://api.groq.com/openai/v1", key="j_url")
+        j_model = st.text_input("Модель-судья", value="llama-3.3-70b-versatile", key="j_model")
+
+    st.divider()
+    st.caption("Ключи используются только для запросов из текущей сессии и не записываются в исходный код.")
+
+prompt = st.text_area("Запрос для обеих моделей", height=130, placeholder="Например: Объясни разницу между TCP и UDP простыми словами и приведи по одному примеру использования.")
+run = st.button("Запустить сравнение", type="primary", use_container_width=True)
+
+def get_client(api_key, base_url):
+    if not api_key.strip():
+        raise ValueError("Не введён API-ключ.")
+    if not base_url.strip():
+        raise ValueError("Не указан Base URL.")
+    return OpenAI(api_key=api_key.strip(), base_url=base_url.strip().rstrip("/"))
+
+def ask_model(api_key, base_url, model, user_prompt):
+    if not model.strip():
+        raise ValueError("Не указано название модели.")
+    client = get_client(api_key, base_url)
     result = client.chat.completions.create(
-        model=model,
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.3,
+        model=model.strip(),
+        messages=[{"role": "user", "content": user_prompt}],
+        temperature=0.7,
     )
-    return result.choices[0].message.content or ""
+    return result.choices[0].message.content or "(Модель вернула пустой ответ.)"
 
-def extract_json(text):
-    text = text.strip()
-    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.I)
-    text = re.sub(r"\s*```$", "", text)
+def extract_json(raw):
+    raw = raw.strip()
+    raw = re.sub(r"^```(?:json)?\s*", "", raw)
+    raw = re.sub(r"\s*```$", "", raw)
     try:
-        return json.loads(text)
+        return json.loads(raw)
     except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", text, flags=re.S)
-        if not match:
-            raise ValueError("Судья вернул ответ не в формате JSON. Попробуй повторить запрос.")
-        return json.loads(match.group(0))
+        match = re.search(r"\{.*\}", raw, re.S)
+        if match:
+            return json.loads(match.group(0))
+        raise ValueError("Судья вернул ответ не в формате JSON. Попробуй другую модель-судью.")
 
-def judge_answers(client, model, prompt, answer_a, answer_b):
-    rubric = """
-Оцени два ответа на запрос пользователя. Ответ A и Ответ B анонимны: не пытайся угадывать модели.
-Используй ТОЛЬКО четыре критерия и веса:
-1. Точность — 40%
-2. Полнота — 25%
-3. Понятность — 20%
-4. Следование инструкции — 15%
+def judge_answers(api_key, base_url, model, original_prompt, answer_a, answer_b):
+    rubric = "\n".join(f"- {name}: вес {weight}%, оценка от 0 до 5" for name, weight in WEIGHTS.items())
+    system = f"""
+Ты — беспристрастный оценщик ответов языковых моделей. Оцени два ответа на исходный запрос.
+Не пытайся угадать, какая модель создала ответ. Оценивай только содержание.
+Рубрика (не добавляй другие критерии):
+{rubric}
 
-Для каждого критерия поставь каждому ответу целое число от 0 до 5.
+Для каждого критерия поставь целое число от 0 до 5 для ответа A и ответа B.
 Итоговый балл каждого ответа вычисли по формуле:
-(точность/5*40) + (полнота/5*25) + (понятность/5*20) + (следование инструкции/5*15).
-Итог — число от 0 до 100.
-
+сумма(оценка критерия / 5 * вес критерия), максимум 100.
+Выбери победителя: "A", "B" или "Ничья".
 Верни только корректный JSON следующей структуры:
-{
-  "scores": {
-    "A": {
-      "Точность": 0,
-      "Полнота": 0,
-      "Понятность": 0,
-      "Следование инструкции": 0,
-      "Итог": 0
-    },
-    "B": {
-      "Точность": 0,
-      "Полнота": 0,
-      "Понятность": 0,
-      "Следование инструкции": 0,
-      "Итог": 0
-    }
-  },
-  "analysis": {
-    "A": {"strengths": ["..."], "errors": ["..."]},
-    "B": {"strengths": ["..."], "errors": ["..."]}
-  },
-  "comparison": "Краткое содержательное сравнение ответов.",
-  "winner": "A или B или Ничья",
-  "reason": "Почему выбран этот результат."
-}
-Не добавляй других критериев. Не завышай баллы без оснований. Если утверждение нельзя проверить из контекста, отмечай неопределённость.
+{{
+  "scores": {{
+    "A": {{"Точность": 0, "Полнота": 0, "Понятность": 0, "Следование инструкции": 0}},
+    "B": {{"Точность": 0, "Полнота": 0, "Понятность": 0, "Следование инструкции": 0}}
+  }},
+  "strengths": {{"A": "...", "B": "..."}},
+  "errors": {{"A": "...", "B": "..."}},
+  "comparison": "...",
+  "winner": "A",
+  "reason": "..."
+}}
 """
-    content = f"""ЗАПРОС ПОЛЬЗОВАТЕЛЯ:
-{prompt}
+    user = f"""ИСХОДНЫЙ ЗАПРОС:
+{original_prompt}
 
 ОТВЕТ A:
 {answer_a}
 
 ОТВЕТ B:
 {answer_b}
-
-{rubric}"""
+"""
+    client = get_client(api_key, base_url)
     result = client.chat.completions.create(
-        model=model,
-        messages=[
-            {"role": "system", "content": "Ты независимый и строгий оценщик качества ответов LLM. Следуй заданной рубрике буквально."},
-            {"role": "user", "content": content},
-        ],
-        temperature=0,
+        model=model.strip(),
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+        temperature=0.1,
     )
     return extract_json(result.choices[0].message.content or "")
 
 def weighted_score(scores):
-    return round(sum((float(scores[k]) / 5.0) * w * 100 for k, w in WEIGHTS.items()), 1)
+    total = 0.0
+    for criterion, weight in WEIGHTS.items():
+        value = max(0, min(5, int(scores[criterion])))
+        total += value / 5 * weight
+    return round(total, 1)
 
-if st.button("Сравнить ответы", type="primary", disabled=not prompt.strip()):
-    if not deepseek_key or not giga_key:
-        st.error("Введи оба API-ключа в боковой панели.")
-    else:
-        try:
-            with st.spinner("Подключаемся к моделям..."):
-                ds_client = make_client(deepseek_key, "https://api.deepseek.com")
-                giga_client = make_client(giga_key, "https://api.aistudio.giga.chat/v1")
-                giga_model = get_giga_model(giga_client)
+if run:
+    if not prompt.strip():
+        st.warning("Сначала введи запрос.")
+        st.stop()
+    missing = []
+    for label, key, url, model in [
+        ("Модель A", a_key, a_url, a_model),
+        ("Модель B", b_key, b_url, b_model),
+        ("Судья", j_key, j_url, j_model),
+    ]:
+        if not key.strip() or not url.strip() or not model.strip():
+            missing.append(label)
+    if missing:
+        st.error("Заполни API-ключ, Base URL и модель для: " + ", ".join(missing))
+        st.stop()
 
-            st.caption(f"Модели: DeepSeek `{deepseek_model}` · GigaChat `{giga_model}`")
-            col_a, col_b = st.columns(2)
-            with col_a:
-                st.subheader("Ответ A · DeepSeek")
-                with st.spinner("DeepSeek формирует ответ..."):
-                    answer_a = ask_model(ds_client, deepseek_model, prompt)
-                st.markdown(answer_a)
-            with col_b:
-                st.subheader("Ответ B · GigaChat")
-                with st.spinner("GigaChat формирует ответ..."):
-                    answer_b = ask_model(giga_client, giga_model, prompt)
-                st.markdown(answer_b)
+    try:
+        with st.spinner("Модель A генерирует ответ..."):
+            answer_a = ask_model(a_key, a_url, a_model, prompt)
+        with st.spinner("Модель B генерирует ответ..."):
+            answer_b = ask_model(b_key, b_url, b_model, prompt)
 
-            with st.spinner("DeepSeek оценивает ответы по рубрике..."):
-                verdict = judge_answers(ds_client, deepseek_model, prompt, answer_a, answer_b)
+        left, right = st.columns(2)
+        with left:
+            st.subheader("Ответ A")
+            st.markdown(answer_a)
+        with right:
+            st.subheader("Ответ B")
+            st.markdown(answer_b)
 
-            st.divider()
-            st.header("Оценка LLM-as-a-Judge")
-            scores = verdict["scores"]
-            # Пересчитываем итоги самостоятельно, чтобы весовая формула была соблюдена.
-            for label in ("A", "B"):
-                scores[label]["Итог"] = weighted_score(scores[label])
+        with st.spinner("Модель-судья оценивает ответы..."):
+            verdict = judge_answers(j_key, j_url, j_model, prompt, answer_a, answer_b)
 
-            score_cols = st.columns(2)
-            for i, label in enumerate(("A", "B")):
-                with score_cols[i]:
-                    st.subheader(f"Ответ {label}")
-                    st.metric("Итоговый балл", f'{scores[label]["Итог"]} / 100')
-                    rows = []
-                    for criterion, weight in WEIGHTS.items():
-                        rows.append({
-                            "Критерий": criterion,
-                            "Вес": f"{int(weight*100)}%",
-                            "Балл": f'{scores[label][criterion]} / 5',
-                        })
-                    st.table(rows)
-                    details = verdict.get("analysis", {}).get(label, {})
-                    st.markdown("**Сильные стороны**")
-                    for item in details.get("strengths", []):
-                        st.markdown(f"- {item}")
-                    st.markdown("**Ошибки и недостатки**")
-                    errors = details.get("errors", [])
-                    if errors:
-                        for item in errors:
-                            st.markdown(f"- {item}")
-                    else:
-                        st.markdown("- Существенные недостатки не указаны.")
+        st.divider()
+        st.header("Вердикт судьи")
+        scores = verdict["scores"]
+        score_a = weighted_score(scores["A"])
+        score_b = weighted_score(scores["B"])
 
-            st.subheader("Сравнение")
-            st.write(verdict.get("comparison", ""))
-            winner = verdict.get("winner", "Не определён")
-            st.subheader(f"Победитель: {winner}")
-            st.write(verdict.get("reason", ""))
-            st.caption("Оценка является результатом работы LLM-судьи, а не объективной гарантией качества.")
-        except Exception as e:
-            st.error(f"Не удалось завершить сравнение: {e}")
-            st.info("Проверь ключи, доступность моделей и лимиты API. Сам ключ сюда не отправляй.")
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Итог A", f"{score_a}/100")
+        c2.metric("Итог B", f"{score_b}/100")
+        winner = verdict.get("winner", "Ничья")
+        c3.metric("Победитель", {"A": "Ответ A", "B": "Ответ B", "Ничья": "Ничья"}.get(winner, winner))
+
+        table = []
+        for criterion, weight in WEIGHTS.items():
+            table.append({
+                "Критерий": criterion,
+                "Вес": f"{weight}%",
+                "Ответ A": f'{scores["A"][criterion]}/5',
+                "Ответ B": f'{scores["B"][criterion]}/5',
+            })
+        st.subheader("Оценки по рубрике")
+        st.table(table)
+
+        x, y = st.columns(2)
+        with x:
+            st.subheader("Сильные стороны A")
+            st.write(verdict.get("strengths", {}).get("A", "—"))
+            st.subheader("Ошибки A")
+            st.write(verdict.get("errors", {}).get("A", "—"))
+        with y:
+            st.subheader("Сильные стороны B")
+            st.write(verdict.get("strengths", {}).get("B", "—"))
+            st.subheader("Ошибки B")
+            st.write(verdict.get("errors", {}).get("B", "—"))
+
+        st.subheader("Сравнение")
+        st.write(verdict.get("comparison", "—"))
+        st.subheader("Почему выбран этот ответ")
+        st.write(verdict.get("reason", "—"))
+
+    except Exception as exc:
+        st.error(f"Не удалось завершить сравнение: {exc}")
+        st.info("Проверь API-ключ, Base URL, точный ID модели, доступность модели и лимиты провайдера.")
+else:
+    st.info("Заполни настройки трёх подключений слева, введи запрос и нажми «Запустить сравнение».")
